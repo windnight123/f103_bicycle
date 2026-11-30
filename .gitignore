@@ -1,0 +1,35 @@
+# Keil MDK 构建输出
+f103_bike/MDK-ARM/f103_bike/
+f103_bike/MDK-ARM/build.log
+f103_bike/MDK-ARM/DebugConfig/
+f103_bike/MDK-ARM/RTE/
+*.uvoptx
+*.uvguix.*
+*.hex
+*.axf
+*.map
+*.o
+*.d
+*.crf
+*.lst
+*.dep
+*.lnp
+*.sct
+*.htm
+
+# 串口日志（运行期生成）
+日志/*.log
+
+# Python
+__pycache__/
+*.pyc
+
+# 中间产物
+.artifacts/
+
+# OS / 编辑器
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
