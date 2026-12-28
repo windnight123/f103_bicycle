@@ -41,9 +41,9 @@ static volatile uint8_t  s_have_edge;       /* 是否已收到过第一个边沿
    否则编译器可以把循环里的读取提到循环外，看不到更新。
    （32 位 float 在 Cortex-M3 上是单条 LDR/STR，访问本身是原子的。） */
 static volatile float s_distance_m;   /* 累计里程 */
-static volatile float s_speed_kmh;    /* 平滑后的瞬时速度 */
+static volatile float s_speed_kmh;    /* 对外输出的速度：有脉冲时低通，无脉冲超时判停车后归零 */
 static uint32_t s_seen_revolutions;   /* 上次主循环看到的圈数，用于发现"有新脉冲" */
-static uint32_t s_last_motion_ms;     /* 最后一次有效转动的时刻 */
+static uint32_t s_last_motion_ms;     /* 最近一个有效边沿被主循环处理的时刻（超时计时起点） */
 
 /*==============================================================================
  * 内部：把"一圈周长"算出来（米）
@@ -104,7 +104,8 @@ void Speed_Init(void)
  * 计数器必然多次回绕。用 32 位无符号相减算时间差时，跨回绕点就会得到
  * 巨额数值（实测出现过 2^32 − 5323 这种值），速度直接算飞。
  *
- * 而 TIM2 已经被无源蜂鸣器的 PWM（CH3）占用。
+ * 早先用 TIM3 在 1 MHz 下 16 位回绕踩过坑；现在虽然蜂鸣器已改用 GPIO
+ * （不再占用 TIM2），测速仍保留已验证的 DWT 方案，不动已调通的时序。
  *
  * 采用的方案：Cortex-M3 内核自带的 DWT->CYCCNT
  * ------------------------------------------------
@@ -199,6 +200,17 @@ void Speed_OnHallEdge(void)
     s_revolutions++;
 }
 
+/* 停车时原子清掉周期与已见边沿标志（关中断保护，避免落在 EXTI 新边沿上）。
+   只由主循环调用；恢复保存的 PRIMASK，兼容从临界区里调用。 */
+static void Speed_ClearMotionState(void)
+{
+    uint32_t primask = __get_PRIMASK();
+    __disable_irq();
+    s_period_us = 0U;
+    s_have_edge = 0U;
+    __set_PRIMASK(primask);
+}
+
 /*==============================================================================
  * 主循环轮询
  *============================================================================*/
@@ -222,58 +234,72 @@ void Speed_Task(uint32_t now_ms)
 
     /* ---- 速度 ----
        先把周期读进局部变量再判断和计算。这个变量在中断里被改写，
-       如果判断与计算各读一次，中间可能被中断插入，导致用了不一致的值
-       （判断时是旧周期、计算时是新周期）。
-       下界用 BIKE_MIN_PULSE_US 兜底：中断里已经过滤过一次，
-       这里再挡一层，防止任何路径下把过短周期当成有效速度。 */
+       如果判断与计算各读一次，中间可能被中断插入，导致用了不一致的值。
+       下界用 BIKE_MIN_PULSE_US 兜底；更新触发只看 have_new_edge。 */
     uint32_t period = s_period_us;
 
-    /* 慢速骑行的关键处理：
-       车轮转一圈最多要 7.5 秒（1 km/h），但主循环 1 ms 就跑一次。
-       如果每轮都要求"有新的周期"才算速度，那么在等下一圈的几秒里
-       速度会一直显示 0，看起来像"测不出来"。
-       正确做法：只要周期还没被判定超时，就持续用最近一次有效周期
-       维持速度值；只有真正判定停车时才归零。 */
     if ((period >= BIKE_MIN_PULSE_US) && (period < BIKE_PERIOD_TIMEOUT_US))
     {
-        /* 只在有新脉冲时才重新计算，避免每毫秒重复做同样的浮点运算
-           （主循环 1 kHz 跑，浮点软件模拟开销可观）。 */
         if (have_new_edge != 0U)
         {
-            /* v(m/s) = 周长 / 周期(s) = 周长 * 1000000 / 周期(us)
-               v(km/h) = v(m/s) * 3.6 */
             float circ = Wheel_CircumferenceM();
             float inst_kmh = (circ * 1000000.0f * 3.6f) / (float)period;
 
-            /* 显示上限保护：万一有异常脉冲漏过过滤，也不让读数飞出物理范围 */
             if (inst_kmh > BIKE_MAX_SPEED_KMH)
             {
                 inst_kmh = BIKE_MAX_SPEED_KMH;
             }
 
-            /* 一阶低通：新值占 1/4。既能跟上加减速，又压掉单圈的量化抖动
-               （脉冲沿的时间精度是 1 us，高速时这是主要噪声来源）。
-
-               但慢速时要加快收敛：滤器需要 4~5 个样本才逼近真值，
-               而 3 km/h 时一圈要 2.5 秒，4 圈就是 10 秒，
-               用户会觉得"速度反应很慢"。
-               做法：周期越长（车速越慢），新值权重越大；
-               周期 >= 1 s（< 7.5 km/h）时直接采信新值。 */
             float alpha;
             if (period >= 1000000U)
             {
-                alpha = 1.0f;      /* 慢速：直接用新测量，反应最快 */
-            }
-            else if (period >= 500000U)
-            {
-                alpha = 0.6f;      /* 中等速度：较快收敛 */
+                alpha = 1.0f;      /* 慢速：直接用新测量 */
             }
             else
             {
-                alpha = 0.25f;     /* 高速：强滤波，抑制量化抖动 */
+                alpha = (period >= 500000U) ? BIKE_SPEED_FILTER_ALPHA_MID
+                                             : BIKE_SPEED_FILTER_ALPHA_FAST;
+                /* 明显加速/减速时加快跟踪，避免正常变速被强滤波拖慢。
+                   用相对变化判断，避免把驻波小抖动误当变速。 */
+                float diff = inst_kmh - s_speed_kmh;
+                if (diff < 0.0f) { diff = -diff; }
+                float ref = (inst_kmh > s_speed_kmh) ? inst_kmh : s_speed_kmh;
+                if ((diff > BIKE_SPEED_FILTER_CHANGE_MIN) &&
+                    (diff > ref * BIKE_SPEED_FILTER_CHANGE_FRAC))
+                {
+                    alpha = BIKE_SPEED_FILTER_ALPHA_CHANGE;
+                }
             }
 
-            s_speed_kmh = s_speed_kmh * (1.0f - alpha) + inst_kmh * alpha;
+            float next = s_speed_kmh * (1.0f - alpha) + inst_kmh * alpha;
+            /* 浮点极小值收口：足够低就视为 0，避免显示 0.01 长期残留 */
+            if (next < 0.01f) { next = 0.0f; }
+            s_speed_kmh = next;
+        }
+        else
+        {
+            /* 没有新脉冲：刚过完上一圈还在等下一圈时保持显示；
+               若等待时间超过按上一圈周期自适应的容忍窗口，判为停车并清零，
+               不再用固定 8 s 把高速急停后的旧速度硬撑数秒。
+               窗口 = 上一圈周期 × STOP_MULT_PCT%（下限 MIN_MS、上限 STOP_TIMEOUT_MS）：
+               35 km/h 急停约 0.43 s 归零并解除超速报警；
+               低速时窗口随周期等比放宽，正常等下一圈不会误清零。 */
+            uint32_t elapsed_ms = now_ms - s_last_motion_ms;
+            uint32_t period_ms = period / 1000U;
+            uint32_t timeout_ms = (period_ms * BIKE_SPEED_STOP_MULT_PCT) / 100U;
+            if (timeout_ms < BIKE_SPEED_STOP_MIN_MS)
+            {
+                timeout_ms = BIKE_SPEED_STOP_MIN_MS;
+            }
+            if (timeout_ms > BIKE_STOP_TIMEOUT_MS)
+            {
+                timeout_ms = BIKE_STOP_TIMEOUT_MS;
+            }
+            if (elapsed_ms > timeout_ms)
+            {
+                s_speed_kmh = 0.0f;
+                Speed_ClearMotionState();
+            }
         }
     }
     else
@@ -282,15 +308,11 @@ void Speed_Task(uint32_t now_ms)
         s_speed_kmh = 0.0f;
     }
 
-    /* ---- 停车判定 ---- */
+    /* ---- 固定 8 s 兜底停车判定（低速或异常时自适应窗口已触及上限） ---- */
     if ((now_ms - s_last_motion_ms) > BIKE_STOP_TIMEOUT_MS)
     {
         s_speed_kmh = 0.0f;
-        /* 停车后清掉周期，重新起步时就不会拿旧周期算速度 */
-        s_period_us = 0U;
-        /* 同时清掉"已收到边沿"标志，让重新起步的第一个脉冲
-           按"第一个边沿"处理，不会拿几秒前的时刻算出一个假速度。 */
-        s_have_edge = 0U;
+        Speed_ClearMotionState();
     }
 }
 

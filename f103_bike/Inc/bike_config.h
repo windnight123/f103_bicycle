@@ -57,6 +57,25 @@
    这里严格取同一个数的微秒形式，让两个阈值同步。 */
 #define BIKE_PERIOD_TIMEOUT_US          (BIKE_STOP_TIMEOUT_MS * 1000U)
 
+/* 无新脉冲时（急停/停车）的自适应停车判定：
+   - 容忍窗口 = 上一圈周期 × 200%（下限 MIN_MS，上限 STOP_TIMEOUT_MS）；
+   - 超过窗口仍无新脉冲即判停车，速度立即归零，重新起步按首个边沿处理；
+   - 35 km/h 急停约 0.43 s 归零并解除超速报警；
+   - 突然减速时下一圈间隔可能拉长到原来的约 2 倍仍不误清零；
+     低速时窗口随周期等比放宽（至 8 s 上限）；
+   - 原来的固定 8 s BIKE_STOP_TIMEOUT_MS 保留为上限/兜底。 */
+#define BIKE_SPEED_STOP_MULT_PCT        200U
+#define BIKE_SPEED_STOP_MIN_MS          300U
+
+/* 有新脉冲时速度一阶低通的权重（越大越跟手）：
+   高速默认 0.55、中速 0.75、慢速 1.0；若单圈测量与当前值差异超过
+   12% 且超过 1 km/h，按 0.85 快速跟踪明显加/减速。 */
+#define BIKE_SPEED_FILTER_ALPHA_FAST    0.55f
+#define BIKE_SPEED_FILTER_ALPHA_MID     0.75f
+#define BIKE_SPEED_FILTER_ALPHA_CHANGE  0.85f
+#define BIKE_SPEED_FILTER_CHANGE_FRAC   0.12f
+#define BIKE_SPEED_FILTER_CHANGE_MIN    1.0f
+
 /* 霍尔脉冲最小间隔保护（微秒）。小于该间隔的脉冲判为抖动/晃动，
    只丢弃，既不计里程也不参与测速。
 
@@ -110,10 +129,9 @@
 #define BIKE_DS18B20_CONV_MS           800U       /* 12 位精度转换时间 750ms，留余量 */
 
 /*==============================================================================
- * 5. 报警音模式（无源蜂鸣器）
+ * 5. 报警鸣停节奏（有源蜂鸣器）
+ * 有源蜂鸣器给直流就响，音高由器件固定，固件只控制通断节奏。
  *============================================================================*/
-#define BIKE_BEEP_TILT_HZ             2700U       /* 倾角报警音高 */
-#define BIKE_BEEP_SPEED_HZ            1800U       /* 超速报警音高 */
 #define BIKE_BEEP_ON_MS                120U       /* 单次鸣叫时长 */
 #define BIKE_BEEP_TILT_GAP_MS          180U       /* 倾角报警：急促（鸣120/停180） */
 #define BIKE_BEEP_SPEED_GAP_MS         600U       /* 超速报警：舒缓（鸣120/停600） */

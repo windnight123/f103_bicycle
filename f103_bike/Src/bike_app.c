@@ -339,12 +339,13 @@ static void SensorTask(void *arg)
  *
  * 优先级放在最低（1），理由：
  *   - 显示是最不关键的功能，任何时候都该给采样/报警/日志让路
- *   - 若放在 Ui(2) 之上，它每 50ms 的 11ms 忙等会把 UiTask 拖慢 22%
+ *   - 若放在 Ui(2) 之上，它每 20ms 的 11ms 忙等会把 UiTask 明显拖慢
  *     （实测日志周期从 1000ms 变成 1222ms，报警节奏也跟着变）
  *   - 放最低后它只在别人都睡眠时用 CPU，UiTask 仍是精确 10ms 节拍
  *
- * 刷新策略：每 5 个 10ms 周期刷一页（50ms/页），8 页 400ms 轮完。
+ * 刷新策略：每 2 个 10ms 周期刷一页（20ms/页），8 页 160ms 轮完。
  * 单页约 11ms，这是本任务唯一的阻塞，已经和 MPU 采样彻底解耦。
+ * 仍为最低优先级，只在其它任务让出 CPU 时运行，不拖慢 10ms 采样/报警。
  *============================================================================*/
 static void OledTask(void *arg)
 {
@@ -363,7 +364,7 @@ static void OledTask(void *arg)
         Wdt_Kick(WDT_TASK_DISPLAY);
 
         tick++;
-        if ((tick >= 5U) && (s_display_ok != 0U))
+        if ((tick >= 2U) && (s_display_ok != 0U))
         {
             tick = 0U;
 
@@ -378,7 +379,7 @@ static void OledTask(void *arg)
                 s_oled_fail++;      /* 写失败累计（现在这个值是真的了） */
                 fail_run++;
 
-                /* 连续 8 页都写不进去（约 400ms），多半是 SDA 被拉死，
+                /* 连续 8 页都写不进去（约 160ms），多半是 SDA 被拉死，
                    打 9 个时钟 + STOP 尝试复位总线；成功后清零继续。 */
                 if (fail_run >= 8U)
                 {
@@ -492,7 +493,6 @@ static void UiTask(void *arg)
 {
     (void)arg;
 
-    uint8_t alarm_div = 0U;
     uint8_t log_div   = 0U;
 
     Log_Printf("\r\n=== BIKE MONITOR v2.2 (4-task) ===\r\n");
@@ -516,6 +516,11 @@ static void UiTask(void *arg)
            放在 UiTask 里与测速统计同源，10 ms 粒度由欠账顺延补偿。 */
         HallSim_Tick();
 #endif
+        /* 测速先于报警：先消费本拍到点的新霍尔周期、更新速度与超时清零，
+           再评估超速，避免同一拍里报警读到上一状态的速度而多滞后一周期。
+           原实现每 50 ms 才跑一次，且排在 Alarm_Evaluate 之后。 */
+        Speed_Task(AttTime_GetMs());
+
         /* 报警判定与节奏：每 10ms
            蜂鸣器与 LED 的明暗节奏靠这个粒度维持。 */
         Alarm_Evaluate();
@@ -526,14 +531,6 @@ static void UiTask(void *arg)
            任一任务停滞则灭灯。由本任务驱动 —— 本任务还能跑，
            本身就说明调度器与更高优先级任务都没卡死。 */
         Wdt_StatusLed(AttTime_GetMs());
-
-        /* 测速统计：每 50ms 足够（速度显示不需要更快） */
-        alarm_div++;
-        if (alarm_div >= 5U)
-        {
-            alarm_div = 0U;
-            Speed_Task(AttTime_GetMs());
-        }
 
         /* 串口日志：每 1 秒 */
         log_div++;

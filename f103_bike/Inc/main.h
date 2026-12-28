@@ -49,13 +49,10 @@ extern "C" {
 
 /* USER CODE END EM */
 
-void HAL_TIM_MspPostInit(TIM_HandleTypeDef *htim);
-
 /* Exported functions prototypes ---------------------------------------------*/
 void Error_Handler(void);
 /* 外设句柄（本由 CubeMX 放在 main.c，这里统一 extern 供驱动文件使用） */
 extern I2C_HandleTypeDef hi2c1;
-extern TIM_HandleTypeDef htim2;
 extern UART_HandleTypeDef huart1;
 
 /* USER CODE BEGIN EFP */
@@ -81,8 +78,8 @@ extern UART_HandleTypeDef huart1;
 #define HALL_SPEED_Pin GPIO_PIN_1
 #define HALL_SPEED_GPIO_Port GPIOA
 #define HALL_SPEED_EXTI_IRQn EXTI1_IRQn
-#define BUZZER_PWM_Pin GPIO_PIN_2
-#define BUZZER_PWM_GPIO_Port GPIOA
+#define BUZZER_Pin GPIO_PIN_2
+#define BUZZER_GPIO_Port GPIOA
 
 /* USER CODE BEGIN Private defines */
 

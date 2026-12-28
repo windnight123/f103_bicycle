@@ -1,7 +1,7 @@
 /**
   ******************************************************************************
   * @file    alarm.c
-  * @brief   声光报警实现
+  * @brief   声光报警实现：有源蜂鸣器 GPIO 开关 + LED，共用同一鸣停节奏
   ******************************************************************************
   */
 #include "alarm.h"
@@ -9,17 +9,19 @@
 #include "main.h"
 #include "attitude_time.h"
 
-extern TIM_HandleTypeDef htim2;
-
-/* TIM2 计数频率 1 MHz（预分频 71，见 CubeMX 的 MX_TIM2_Init） */
-#define ALARM_TIM_HZ        1000000U
-
 /* 外接 LED：PB0，高电平点亮（GPIO -> 限流电阻 -> LED -> GND）。
    这是报警唯一的灯光输出。
    注意：板载 PC13 已改为"任务心跳指示"，不再跟随报警，
    由 task_wdt.c 的 Wdt_StatusLed() 驱动。 */
 #define LED_AUX_ON_LEVEL    GPIO_PIN_SET
 #define LED_AUX_OFF_LEVEL   GPIO_PIN_RESET
+
+/* 有源蜂鸣器：PA2 普通推挽 GPIO，给直流就响，不需要 PWM 方波。
+   CubeMX 已在 MX_GPIO_Init() 里把 PA2 配成推挽输出并置低；
+   这里只负责开关，鸣停节奏由 Alarm_Task() 按毫秒推进。
+   若所用有源蜂鸣器模块是低电平触发，交换下面两个宏即可。 */
+#define BUZZER_ON_LEVEL     GPIO_PIN_SET
+#define BUZZER_OFF_LEVEL    GPIO_PIN_RESET
 
 /*==============================================================================
  * 状态
@@ -32,46 +34,27 @@ static uint32_t s_phase_start_ms;   /* 当前"鸣"或"停"阶段的起点 */
 static uint8_t  s_phase_on;         /* 1 = 正在鸣叫阶段 */
 
 static uint8_t  s_manual_active;    /* 非阻塞单次播放 */
-static uint16_t s_manual_freq;
 static uint32_t s_manual_start_ms;
 static uint16_t s_manual_dur_ms;
 
 /*==============================================================================
- * 底层：设置蜂鸣器输出频率与开关
+ * 底层：蜂鸣器开关
  *============================================================================*/
-static void Buzzer_SetFreq(uint16_t freq_hz)
+static void Buzzer_Set(uint8_t on)
 {
-    if (freq_hz == 0U)
-    {
-        return;
-    }
-
-    /* 1 MHz / freq - 1 = 周期寄存器值。
-       例：2700 Hz -> 1000000/2700 = 370 -> ARR = 369 */
-    uint32_t arr = (ALARM_TIM_HZ / (uint32_t)freq_hz);
-    if (arr < 2U)
-    {
-        arr = 2U;
-    }
-    arr -= 1U;
-
-    __HAL_TIM_SET_AUTORELOAD(&htim2, arr);
-    /* 50% 占空比：方波对称时蜂鸣器声压最大 */
-    __HAL_TIM_SET_COMPARE(&htim2, TIM_CHANNEL_3, (arr + 1U) / 2U);
+    HAL_GPIO_WritePin(BUZZER_GPIO_Port, BUZZER_Pin,
+                      on ? BUZZER_ON_LEVEL : BUZZER_OFF_LEVEL);
+    s_buzzer_on = on ? 1U : 0U;
 }
 
-static void Buzzer_On(uint16_t freq_hz)
+static void Buzzer_On(void)
 {
-    Buzzer_SetFreq(freq_hz);
-    /* 需要重新使能输出通道：STOP 之后要再 START */
-    (void)HAL_TIM_PWM_Start(&htim2, TIM_CHANNEL_3);
-    s_buzzer_on = 1U;
+    Buzzer_Set(1U);
 }
 
 static void Buzzer_Off(void)
 {
-    (void)HAL_TIM_PWM_Stop(&htim2, TIM_CHANNEL_3);
-    s_buzzer_on = 0U;
+    Buzzer_Set(0U);
 }
 
 /*==============================================================================
@@ -90,27 +73,19 @@ void Alarm_SetLed(uint8_t on)
 /*==============================================================================
  * 初始化
  *
- * 注意：TIM2 的 PWM 通道由 CubeMX 的 MX_TIM2_Init() 配置好，
- * 但它只配置、不启动输出（HAL_TIM_PWM_Init 不调用 Start），
- * 而且 MspPostInit 里会把 PA2 复用到 AF 推挽。
- * 这里只负责首次把通道启动起来并立刻关掉，避免上电"滴"一声。
+ * PA2 已经由 CubeMX 的 MX_GPIO_Init() 配成普通推挽输出并置低，
+ * 这里只需再明确关断一次，保证上电不"滴"。
  *============================================================================*/
 void Alarm_Init(void)
 {
     s_src_mask        = ALARM_SRC_NONE;
-    s_buzzer_on       = 0U;
     s_led_on          = 0U;
     s_phase_on        = 0U;
     s_phase_start_ms  = AttTime_GetMs();
     s_manual_active   = 0U;
-    s_manual_freq     = 0U;
     s_manual_dur_ms   = 0U;
 
-    /* 先设好频率再启动，避免启动瞬间用默认 ARR 出怪音 */
-    Buzzer_SetFreq(BIKE_BEEP_TILT_HZ);
-    (void)HAL_TIM_PWM_Start(&htim2, TIM_CHANNEL_3);
-    (void)HAL_TIM_PWM_Stop(&htim2, TIM_CHANNEL_3);
-
+    Buzzer_Off();
     Alarm_SetLed(0U);
 }
 
@@ -149,15 +124,14 @@ uint8_t Alarm_IsActive(void)
 }
 
 /*==============================================================================
- * 单次播放（非阻塞）
+ * 单次播放（非阻塞，有源蜂鸣器音高固定，只指定时长）
  *============================================================================*/
-void Alarm_PlayOnce(uint16_t freq_hz, uint16_t duration_ms)
+void Alarm_PlayOnce(uint16_t duration_ms)
 {
-    s_manual_active = 1U;
-    s_manual_freq   = freq_hz;
-    s_manual_dur_ms = duration_ms;
+    s_manual_active   = 1U;
+    s_manual_dur_ms   = duration_ms;
     s_manual_start_ms = AttTime_GetMs();
-    Buzzer_On(freq_hz);
+    Buzzer_On();
     Alarm_SetLed(1U);
 }
 
@@ -191,19 +165,12 @@ void Alarm_Task(uint32_t now_ms)
         return;
     }
 
-    /* ---- 选音高与节奏：倾角优先（安全性更高） ---- */
-    uint16_t freq = BIKE_BEEP_TILT_HZ;
+    /* ---- 选节奏：倾角优先（安全性更高），有源蜂鸣器不改音高 ---- */
     uint16_t on_ms  = BIKE_BEEP_ON_MS;
     uint16_t gap_ms = BIKE_BEEP_TILT_GAP_MS;
 
-    if ((s_src_mask & ALARM_SRC_TILT) != 0U)
+    if ((s_src_mask & ALARM_SRC_TILT) == 0U)
     {
-        freq   = BIKE_BEEP_TILT_HZ;
-        gap_ms = BIKE_BEEP_TILT_GAP_MS;
-    }
-    else
-    {
-        freq   = BIKE_BEEP_SPEED_HZ;
         gap_ms = BIKE_BEEP_SPEED_GAP_MS;
     }
 
@@ -214,7 +181,7 @@ void Alarm_Task(uint32_t now_ms)
         /* 鸣叫阶段 */
         if (s_buzzer_on == 0U)
         {
-            Buzzer_On(freq);
+            Buzzer_On();
             Alarm_SetLed(1U);
         }
 
@@ -234,7 +201,7 @@ void Alarm_Task(uint32_t now_ms)
         {
             s_phase_on       = 1U;
             s_phase_start_ms = now_ms;
-            Buzzer_On(freq);
+            Buzzer_On();
             Alarm_SetLed(1U);
         }
     }
